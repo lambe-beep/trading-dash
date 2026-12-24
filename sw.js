@@ -1,4 +1,4 @@
-const V = "tdash-v2";
+const V = "tdash-v4";
 const SHELL = ["./", "./index.html", "./style.css", "./app.js", "./config.js", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png"];
 self.addEventListener("install", e => e.waitUntil(caches.open(V).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())));
 // stesso dominio dell'app ebook: cancellare SOLO le cache di questa app

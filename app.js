@@ -38,13 +38,16 @@ async function api(token, path) {
   if (!r.ok) throw new Error("Drive " + r.status);
   return r.json();
 }
-const find = async (token, q) => (await api(token, `?q=${encodeURIComponent(q + " and trashed=false")}&orderBy=modifiedTime desc&fields=files(id)`)).files;
+const find = async (token, q) => (await api(token, `?q=${encodeURIComponent(q + " and trashed=false")}&orderBy=modifiedTime desc&fields=files(id,modifiedTime)`)).files;
 async function fetchData(token) {
   const dir = await find(token, `name='${CFG.FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder'`);
   if (!dir.length) throw new Error(`Cartella ${CFG.FOLDER_NAME} non trovata su questo account Google`);
   const f = await find(token, `name='${CFG.FILE_NAME}' and '${dir[0].id}' in parents`);
   if (!f.length) throw new Error("Il minipc non ha ancora inviato dati");
-  return api(token, `/${f[0].id}?alt=media`);
+  if (data && store.get("mod") === f[0].modifiedTime) return data;
+  const d = await api(token, `/${f[0].id}?alt=media`);
+  store.set("mod", f[0].modifiedTime);
+  return d;
 }
 // user=true: chiamata da un tocco, può aprire la finestra di Google
 async function refresh(user) {
@@ -90,6 +93,30 @@ function drop(e) {
 document.addEventListener("pointerup", drop);
 document.addEventListener("pointercancel", drop);
 
+// ---------- andamento del floating P/L di una posizione aperta
+function plChart(h) {
+  if (!h || h.length < 2) return `<div class="dim">Storico non ancora disponibile.</div>`;
+  const x0 = h[0][0], dx = h.at(-1)[0] - x0 || 1, ys = h.map(p => p[1]);
+  const min = Math.min(...ys), max = Math.max(...ys), lo = Math.min(min, 0), dy = (Math.max(max, 0) - lo) || 1;
+  const Y = v => (96 - 92 * (v - lo) / dy).toFixed(1);
+  const d = h.map((p, i) => `${i ? "L" : "M"}${(300 * (p[0] - x0) / dx).toFixed(1)},${Y(p[1])}`).join("");
+  const at = s => hhmm(new Date(s * 1000).toISOString());
+  return `<svg viewBox="0 0 300 100" preserveAspectRatio="none">
+  <line x1="0" x2="300" y1="${Y(0)}" y2="${Y(0)}" stroke="var(--dim)" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/>
+  <path d="${d}" fill="none" stroke="var(--up)" stroke-width="1.6" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>
+  <div class="row dim"><span>${at(x0)}</span><span>${at(h.at(-1)[0])}</span></div>
+  <div class="row dim"><span>minimo ${signed(min)}</span><span>massimo ${signed(max)}</span></div>`;
+}
+const posRow = p => `<div class="item tap" data-pos="${p.ticket}">
+  <div class="row"><span>${esc(p.symbol)} ${esc(p.deal_type)} ${p.volume} <span class="dim">${view.pos === p.ticket ? "▾" : "▸"}</span></span><b>${signed(p.profit)}</b></div>
+  <div class="row dim"><span>${eaName(p)}</span><span>rischio ${p.risk_eur === "" || p.risk_eur == null ? "—" : money(p.risk_eur)}</span></div>
+  ${view.pos === p.ticket ? plChart(p.hist) : ""}</div>`;
+
+const closedRow = c => `<div class="item ${c.ticket ? "tap" : ""}" ${c.ticket ? `data-pos="${c.ticket}"` : ""}>
+  <div class="row"><span>${esc(c.symbol)} ${esc(c.deal_type)} ${c.volume} <span class="dim">${c.ticket ? (view.pos === c.ticket ? "▾" : "▸") : ""}</span></span><b>${signed(c.profit)}</b></div>
+  <div class="row dim"><span>${eaName(c)}</span><span>${esc(c.close_ts.slice(5, 16))}${c.duration ? " · " + esc(c.duration) : ""}</span></div>
+  ${c.ticket && view.pos === c.ticket ? plChart(c.hist) : ""}</div>`;
+
 // ---------- schermate
 const ago = iso => { const m = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000)); return m < 1 ? "adesso" : m < 60 ? m + " min fa" : m < 2880 ? Math.round(m / 60) + " ore fa" : Math.round(m / 1440) + " giorni fa"; };
 const hhmm = iso => iso ? new Date(iso).toLocaleString("it-IT", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
@@ -121,9 +148,8 @@ const eaName = r => esc(r.ea || "magic " + r.magic);
 function detail(b) {
   let h = `<div class="tabs"><button data-back="1">‹ Conti</button></div>` + summary(b) +
     tabs("tab", [["pos", "Aperte"], ["chiusi", "Chiuse"], ["ea", "Per EA"], ["simboli", "Per simbolo"], ["graf", "Grafico"]]);
-  if (view.tab === "pos") h += list(b.positions.map(p => item(`${esc(p.symbol)} ${esc(p.deal_type)} ${p.volume}`, signed(p.profit), eaName(p),
-    `rischio ${p.risk_eur === "" || p.risk_eur == null ? "—" : money(p.risk_eur)}`)));
-  if (view.tab === "chiusi") h += list(b.closed.map(c => item(`${esc(c.symbol)} ${esc(c.deal_type)} ${c.volume}`, signed(c.profit), eaName(c), esc(c.close_ts.slice(5, 16)))));
+  if (view.tab === "pos") h += list(b.positions.map(posRow));
+  if (view.tab === "chiusi") h += list(b.closed.map(closedRow));
   if (view.tab === "ea" || view.tab === "simboli") {
     const p = b.periods[view.period];
     h += tabs("period", [["oggi", "Oggi"], ["settimana", "Settimana"], ["mese", "Mese"], ["tutto", "Tutto"]]) +
@@ -143,10 +169,11 @@ function render() {
 }
 document.addEventListener("click", e => {
   if (e.target.closest(".grip")) return;
-  const t = e.target.closest("[data-b],[data-back],[data-tab],[data-period]"); if (!t) return;
+  const t = e.target.closest("[data-b],[data-back],[data-tab],[data-period],[data-pos]"); if (!t) return;
   if (t.dataset.b !== undefined) { view.broker = data.brokers[+t.dataset.b].name; view.tab = "pos"; history.pushState(1, ""); scrollTo(0, 0); }
   else if (t.dataset.back) return history.back();
   else if (t.dataset.tab) view.tab = t.dataset.tab;
+  else if (t.dataset.pos) view.pos = view.pos === +t.dataset.pos ? null : +t.dataset.pos;
   else view.period = t.dataset.period;
   render();
 });

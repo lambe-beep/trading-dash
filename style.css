@@ -20,3 +20,4 @@ svg{width:100%;height:110px;display:block;margin-top:8px}
 .grip{touch-action:none;cursor:grab;color:var(--dim);font-size:20px;line-height:1;padding:8px 12px;margin:-8px -4px -8px -10px;user-select:none;-webkit-user-select:none}
 .card .row .name{flex:1}
 .card.drag{position:relative;z-index:2;border-color:var(--acc);box-shadow:0 8px 24px #000a}
+.tap{cursor:pointer}

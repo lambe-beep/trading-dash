@@ -57,6 +57,39 @@ async function refresh(user) {
 }
 function note(t) { $("msg").textContent = t; $("msg").hidden = !t; }
 
+// ---------- ordine dei conti (scelto trascinando, salvato sul telefono)
+const ordered = () => {
+  const o = store.get("order") || [], pos = i => { const n = o.indexOf(data.brokers[i].name); return n < 0 ? o.length + i : n; };
+  return data.brokers.map((_, i) => i).sort((a, b) => pos(a) - pos(b));
+};
+let drag = null;
+document.addEventListener("pointerdown", e => {
+  const g = e.target.closest(".grip"); if (!g || drag || e.button > 0) return;
+  e.preventDefault();
+  const card = g.closest(".card");
+  drag = { card, id: e.pointerId, y: e.clientY + scrollY };
+  card.classList.add("drag");
+});
+document.addEventListener("pointermove", e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  const c = drag.card, shift = () => e.clientY + scrollY - drag.y;
+  c.style.transform = `translateY(${shift()}px)`;
+  // scambio con la vicina quando il dito ne supera la metà (la scheda non cambia posto sotto il dito)
+  const swap = (other, before) => { const top = c.offsetTop; before ? other.before(c) : other.after(c); drag.y += c.offsetTop - top; c.style.transform = `translateY(${shift()}px)`; };
+  const prev = c.previousElementSibling, next = c.nextElementSibling, mid = el => el.getBoundingClientRect().top + el.offsetHeight / 2;
+  if (prev && e.clientY < mid(prev)) swap(prev, true);
+  else if (next && e.clientY > mid(next)) swap(next, false);
+  if (e.clientY < 60) scrollBy(0, -12); else if (e.clientY > innerHeight - 60) scrollBy(0, 12);
+});
+function drop(e) {
+  if (!drag || e.pointerId !== drag.id) return;
+  drag.card.classList.remove("drag"); drag.card.style.transform = ""; drag = null;
+  store.set("order", [...document.querySelectorAll("#main [data-b]")].map(el => data.brokers[+el.dataset.b].name));
+  render();
+}
+document.addEventListener("pointerup", drop);
+document.addEventListener("pointercancel", drop);
+
 // ---------- schermate
 const ago = iso => { const m = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000)); return m < 1 ? "adesso" : m < 60 ? m + " min fa" : m < 2880 ? Math.round(m / 60) + " ore fa" : Math.round(m / 1440) + " giorni fa"; };
 const hhmm = iso => iso ? new Date(iso).toLocaleString("it-IT", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
@@ -71,7 +104,7 @@ function chart(points) {
   <div class="row dim"><span>${hhmm(points[0][0])}</span><span>min ${money(lo)} · max ${money(hi)}</span><span>${hhmm(points.at(-1)[0])}</span></div>`;
 }
 const summary = (b, i, open) => `<div class="card" ${open ? `data-b="${i}"` : ""}>
-  <div class="row"><span class="name">${esc(b.name)}</span><span class="${old(b) ? "warn" : "dim"}">letto ${hhmm(b.ts)}</span></div>
+  <div class="row">${open ? `<span class="grip" title="Trascina per spostare">⠿</span>` : ""}<span class="name">${esc(b.name)}</span><span class="${old(b) ? "warn" : "dim"}">letto ${hhmm(b.ts)}</span></div>
   <div class="row"><span class="big">${money(b.equity)}</span><span>${signed(b.floating ?? 0)}</span></div>
   <div class="grid"><div><span class="dim">Saldo</span><b>${money(b.balance)}</b></div>
   <div><span class="dim">Posizioni</span><b>${b.n_positions ?? "—"}</b></div>
@@ -101,14 +134,15 @@ function detail(b) {
   return h;
 }
 function render() {
-  if (!data) return;
+  if (!data || drag) return;   // niente ridisegno mentre si trascina
   const minutes = (Date.now() - Date.parse(data.generated)) / 60000, stale = minutes > 3 * data.export_minutes + 2;
   const col = { attiva: "", pausa: " · raccolta in pausa", ferma: " · RACCOLTA FERMA" }[data.collector];
   $("stamp").innerHTML = `<span class="${stale || data.collector === "ferma" ? "warn" : ""}">Dati di ${ago(data.generated)} (${hhmm(data.generated)})${col}${stale ? " · il minipc non invia da un po'" : ""}</span>`;
   const b = data.brokers.find(x => x.name === view.broker);
-  $("main").innerHTML = b ? detail(b) : data.brokers.map((x, i) => summary(x, i, true)).join("");
+  $("main").innerHTML = b ? detail(b) : ordered().map(i => summary(data.brokers[i], i, true)).join("");
 }
 document.addEventListener("click", e => {
+  if (e.target.closest(".grip")) return;
   const t = e.target.closest("[data-b],[data-back],[data-tab],[data-period]"); if (!t) return;
   if (t.dataset.b !== undefined) { view.broker = data.brokers[+t.dataset.b].name; view.tab = "pos"; history.pushState(1, ""); scrollTo(0, 0); }
   else if (t.dataset.back) return history.back();

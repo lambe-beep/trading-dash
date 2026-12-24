@@ -22,14 +22,14 @@ function loadGis() {
   }));
 }
 const validToken = () => { const t = store.get("tok"); return t && Date.now() < t.e - 60000 ? t.t : null; };
-async function login() {
+async function login(choose) {
   await loadGis();
   return new Promise((ok, ko) => {
     google.accounts.oauth2.initTokenClient({
       client_id: CFG.CLIENT_ID, scope: "https://www.googleapis.com/auth/drive.readonly",
       callback: r => { if (r.error) return ko(new Error(r.error)); store.set("tok", { t: r.access_token, e: Date.now() + r.expires_in * 1000 }); store.set("ok", 1); ok(r.access_token); },
       error_callback: e => ko(new Error(e.type || "accesso negato"))
-    }).requestAccessToken({ prompt: store.get("ok") ? "" : "consent" });
+    }).requestAccessToken({ prompt: choose ? "select_account" : store.get("ok") ? "" : "consent" });
   });
 }
 async function api(token, path) {
@@ -57,6 +57,16 @@ async function refresh(user) {
     if (!token) { if (!user) { note("Accesso Google scaduto: tocca Aggiorna per i dati nuovi."); return; } token = await login(); }
     data = await fetchData(token); store.set("data", data); note(""); render();
   } catch (e) { note(e.message); } finally { busy = false; }
+}
+// scelta di un altro account Google: i dati del precedente vengono tolti dal telefono
+async function switchAccount() {
+  if (busy) return; busy = true;
+  try {
+    const token = await login(true);
+    data = null; view.broker = null; store.set("data", null); store.set("mod", null);
+    $("main").innerHTML = ""; $("stamp").textContent = "Lettura dei dati…";
+    data = await fetchData(token); store.set("data", data); note(""); render();
+  } catch (e) { note(e.message); if (!data) $("stamp").textContent = "Nessun dato da mostrare."; } finally { busy = false; }
 }
 function note(t) { $("msg").textContent = t; $("msg").hidden = !t; }
 
@@ -179,6 +189,7 @@ document.addEventListener("click", e => {
 });
 addEventListener("popstate", () => { view.broker = null; render(); });
 $("btn").onclick = () => refresh(true);
+$("acc").onclick = switchAccount;
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { render(); refresh(false); } });
 setInterval(() => { if (!document.hidden) { render(); refresh(false); } }, 60000);
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");

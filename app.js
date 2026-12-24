@@ -1,0 +1,125 @@
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const money = v => (v ?? 0).toLocaleString("it-IT", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const signed = v => `<span class="${v > 0 ? "up" : v < 0 ? "dn" : ""}">${v > 0 ? "+" : ""}${money(v)}</span>`;
+// Chiavi "td_": l'app ebook sta sullo stesso dominio e usa le sue ("gd_").
+const store = {
+  get: k => { try { return JSON.parse(localStorage.getItem("td_" + k)); } catch (e) { return null; } },
+  set: (k, v) => { try { localStorage.setItem("td_" + k, JSON.stringify(v)); } catch (e) { } }
+};
+const view = { broker: null, tab: "pos", period: "oggi" };
+let data = store.get("data"), busy = false;
+
+// ---------- Google Drive (sola lettura)
+let gisLoading;
+function loadGis() {
+  if (window.google?.accounts?.oauth2) return Promise.resolve();
+  return gisLoading || (gisLoading = new Promise((ok, ko) => {
+    const s = document.createElement("script"); s.src = "https://accounts.google.com/gsi/client";
+    s.onload = ok; s.onerror = () => { gisLoading = null; ko(new Error("Google non raggiungibile (sei offline?)")); };
+    document.head.appendChild(s);
+  }));
+}
+const validToken = () => { const t = store.get("tok"); return t && Date.now() < t.e - 60000 ? t.t : null; };
+async function login() {
+  await loadGis();
+  return new Promise((ok, ko) => {
+    google.accounts.oauth2.initTokenClient({
+      client_id: CFG.CLIENT_ID, scope: "https://www.googleapis.com/auth/drive.readonly",
+      callback: r => { if (r.error) return ko(new Error(r.error)); store.set("tok", { t: r.access_token, e: Date.now() + r.expires_in * 1000 }); store.set("ok", 1); ok(r.access_token); },
+      error_callback: e => ko(new Error(e.type || "accesso negato"))
+    }).requestAccessToken({ prompt: store.get("ok") ? "" : "consent" });
+  });
+}
+async function api(token, path) {
+  const r = await fetch("https://www.googleapis.com/drive/v3/files" + path, { headers: { Authorization: "Bearer " + token }, cache: "no-store" });
+  if (r.status === 401) { store.set("tok", null); throw new Error("Accesso Google scaduto: tocca Aggiorna"); }
+  if (!r.ok) throw new Error("Drive " + r.status);
+  return r.json();
+}
+const find = async (token, q) => (await api(token, `?q=${encodeURIComponent(q + " and trashed=false")}&orderBy=modifiedTime desc&fields=files(id)`)).files;
+async function fetchData(token) {
+  const dir = await find(token, `name='${CFG.FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder'`);
+  if (!dir.length) throw new Error(`Cartella ${CFG.FOLDER_NAME} non trovata su questo account Google`);
+  const f = await find(token, `name='${CFG.FILE_NAME}' and '${dir[0].id}' in parents`);
+  if (!f.length) throw new Error("Il minipc non ha ancora inviato dati");
+  return api(token, `/${f[0].id}?alt=media`);
+}
+// user=true: chiamata da un tocco, può aprire la finestra di Google
+async function refresh(user) {
+  if (busy) return; busy = true;
+  try {
+    let token = validToken();
+    if (!token) { if (!user) { note("Accesso Google scaduto: tocca Aggiorna per i dati nuovi."); return; } token = await login(); }
+    data = await fetchData(token); store.set("data", data); note(""); render();
+  } catch (e) { note(e.message); } finally { busy = false; }
+}
+function note(t) { $("msg").textContent = t; $("msg").hidden = !t; }
+
+// ---------- schermate
+const ago = iso => { const m = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000)); return m < 1 ? "adesso" : m < 60 ? m + " min fa" : m < 2880 ? Math.round(m / 60) + " ore fa" : Math.round(m / 1440) + " giorni fa"; };
+const hhmm = iso => iso ? new Date(iso).toLocaleString("it-IT", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
+// dato del conto più vecchio di due giri di raccolta (+ margine)
+const old = b => !b.ts || Date.parse(data.generated) - Date.parse(b.ts) > (2 * data.poll_seconds + 120) * 1000;
+function chart(points) {
+  if (!points || points.length < 2) return `<div class="dim">Grafico: dati insufficienti</div>`;
+  const xs = points.map(p => Date.parse(p[0])), ys = points.map(p => p[1]);
+  const x0 = xs[0], dx = xs.at(-1) - x0 || 1, lo = Math.min(...ys), hi = Math.max(...ys), dy = hi - lo || 1;
+  const d = points.map((p, i) => `${i ? "L" : "M"}${(300 * (xs[i] - x0) / dx).toFixed(1)},${(96 - 90 * (p[1] - lo) / dy).toFixed(1)}`).join("");
+  return `<svg viewBox="0 0 300 100" preserveAspectRatio="none"><path d="${d}" fill="none" stroke="var(--acc)" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>
+  <div class="row dim"><span>${hhmm(points[0][0])}</span><span>min ${money(lo)} · max ${money(hi)}</span><span>${hhmm(points.at(-1)[0])}</span></div>`;
+}
+const summary = (b, i, open) => `<div class="card" ${open ? `data-b="${i}"` : ""}>
+  <div class="row"><span class="name">${esc(b.name)}</span><span class="${old(b) ? "warn" : "dim"}">letto ${hhmm(b.ts)}</span></div>
+  <div class="row"><span class="big">${money(b.equity)}</span><span>${signed(b.floating ?? 0)}</span></div>
+  <div class="grid"><div><span class="dim">Saldo</span><b>${money(b.balance)}</b></div>
+  <div><span class="dim">Posizioni</span><b>${b.n_positions ?? "—"}</b></div>
+  <div><span class="dim">Rischio €</span><b>${money(b.risk)}</b></div>
+  <div><span class="dim">Oggi</span><b>${signed(b.periods.oggi.pl)}</b></div>
+  <div><span class="dim">Settimana</span><b>${signed(b.periods.settimana.pl)}</b></div>
+  <div><span class="dim">Mese</span><b>${signed(b.periods.mese.pl)}</b></div></div>
+  ${b.no_risk ? `<div class="warn">${b.no_risk} posizioni senza rischio calcolabile (non incluse)</div>` : ""}
+  ${b.error ? `<div class="warn">Errore: ${esc(b.error)}</div>` : ""}</div>`;
+const tabs = (key, list) => `<div class="tabs">${list.map(([v, l]) => `<button data-${key}="${v}" class="${view[key] === v ? "on" : ""}">${l}</button>`).join("")}</div>`;
+const item = (l, r, sub, sub2 = "") => `<div class="item"><div class="row"><span>${l}</span><b>${r}</b></div><div class="row dim"><span>${sub}</span><span>${sub2}</span></div></div>`;
+const list = a => `<div class="card">${a.length ? a.join("") : `<div class="dim">Niente da mostrare.</div>`}</div>`;
+const eaName = r => esc(r.ea || "magic " + r.magic);
+function detail(b) {
+  let h = `<div class="tabs"><button data-back="1">‹ Conti</button></div>` + summary(b) +
+    tabs("tab", [["pos", "Aperte"], ["chiusi", "Chiuse"], ["ea", "Per EA"], ["simboli", "Per simbolo"], ["graf", "Grafico"]]);
+  if (view.tab === "pos") h += list(b.positions.map(p => item(`${esc(p.symbol)} ${esc(p.deal_type)} ${p.volume}`, signed(p.profit), eaName(p),
+    `rischio ${p.risk_eur === "" || p.risk_eur == null ? "—" : money(p.risk_eur)}`)));
+  if (view.tab === "chiusi") h += list(b.closed.map(c => item(`${esc(c.symbol)} ${esc(c.deal_type)} ${c.volume}`, signed(c.profit), eaName(c), esc(c.close_ts.slice(5, 16)))));
+  if (view.tab === "ea" || view.tab === "simboli") {
+    const p = b.periods[view.period];
+    h += tabs("period", [["oggi", "Oggi"], ["settimana", "Settimana"], ["mese", "Mese"], ["tutto", "Tutto"]]) +
+      `<div class="card row"><span>${p.n} chiusure · ${p.win}% positive</span><b>${signed(p.pl)}</b></div>` +
+      list(p[view.tab].map(g => item(esc(g.name), signed(g.pl), `${g.n} chiusure`, `${g.win}% positive`)));
+  }
+  if (view.tab === "graf") h += `<h2>Equity, ultime 48 ore</h2><div class="card">${chart(b.equity_hist.d2)}</div><h2>Equity, ultimi 180 giorni</h2><div class="card">${chart(b.equity_hist.d180)}</div>`;
+  return h;
+}
+function render() {
+  if (!data) return;
+  const minutes = (Date.now() - Date.parse(data.generated)) / 60000, stale = minutes > 3 * data.export_minutes + 2;
+  const col = { attiva: "", pausa: " · raccolta in pausa", ferma: " · RACCOLTA FERMA" }[data.collector];
+  $("stamp").innerHTML = `<span class="${stale || data.collector === "ferma" ? "warn" : ""}">Dati di ${ago(data.generated)} (${hhmm(data.generated)})${col}${stale ? " · il minipc non invia da un po'" : ""}</span>`;
+  const b = data.brokers.find(x => x.name === view.broker);
+  $("main").innerHTML = b ? detail(b) : data.brokers.map((x, i) => summary(x, i, true)).join("");
+}
+document.addEventListener("click", e => {
+  const t = e.target.closest("[data-b],[data-back],[data-tab],[data-period]"); if (!t) return;
+  if (t.dataset.b !== undefined) { view.broker = data.brokers[+t.dataset.b].name; view.tab = "pos"; history.pushState(1, ""); scrollTo(0, 0); }
+  else if (t.dataset.back) return history.back();
+  else if (t.dataset.tab) view.tab = t.dataset.tab;
+  else view.period = t.dataset.period;
+  render();
+});
+addEventListener("popstate", () => { view.broker = null; render(); });
+$("btn").onclick = () => refresh(true);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { render(); refresh(false); } });
+setInterval(() => { if (!document.hidden) { render(); refresh(false); } }, 60000);
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+render(); if (store.get("ok")) refresh(false);
+loadGis().catch(() => { });   // caricato prima, così il tocco apre subito la finestra di accesso

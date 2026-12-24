@@ -28,7 +28,9 @@ async function login(choose) {
     google.accounts.oauth2.initTokenClient({
       client_id: CFG.CLIENT_ID, scope: "https://www.googleapis.com/auth/drive.readonly",
       callback: r => { if (r.error) return ko(new Error(r.error)); store.set("tok", { t: r.access_token, e: Date.now() + r.expires_in * 1000 }); store.set("ok", 1); ok(r.access_token); },
-      error_callback: e => ko(new Error(e.type || "accesso negato"))
+      error_callback: e => ko(new Error(e.type || "accesso negato")),
+      // con l'account già noto Google salta la scelta: la finestra si apre e si chiude da sola
+      ...(!choose && store.get("hint") ? { login_hint: store.get("hint") } : {})
     }).requestAccessToken({ prompt: choose ? "select_account" : store.get("ok") ? "" : "consent" });
   });
 }
@@ -49,6 +51,13 @@ async function fetchData(token) {
   store.set("mod", f[0].modifiedTime);
   return d;
 }
+// ricorda quale account ha dato i dati, per i rinnovi successivi
+async function saveHint(token) {
+  try {
+    const r = await fetch("https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)", { headers: { Authorization: "Bearer " + token } });
+    if (r.ok) store.set("hint", (await r.json()).user.emailAddress);
+  } catch (e) { }
+}
 // user=true: chiamata da un tocco, può aprire la finestra di Google
 async function refresh(user) {
   if (busy) return; busy = true;
@@ -56,6 +65,7 @@ async function refresh(user) {
     let token = validToken();
     if (!token) { if (!user) { note("Accesso Google scaduto: tocca Aggiorna per i dati nuovi."); return; } token = await login(); }
     data = await fetchData(token); store.set("data", data); note(""); render();
+    if (!store.get("hint")) await saveHint(token);
   } catch (e) { note(e.message); } finally { busy = false; }
 }
 // scelta di un altro account Google: i dati del precedente vengono tolti dal telefono
@@ -63,7 +73,8 @@ async function switchAccount() {
   if (busy) return; busy = true;
   try {
     const token = await login(true);
-    data = null; view.broker = null; store.set("data", null); store.set("mod", null);
+    data = null; view.broker = null; store.set("data", null); store.set("mod", null); store.set("hint", null);
+    await saveHint(token);
     $("main").innerHTML = ""; $("stamp").textContent = "Lettura dei dati…";
     data = await fetchData(token); store.set("data", data); note(""); render();
   } catch (e) { note(e.message); if (!data) $("stamp").textContent = "Nessun dato da mostrare."; } finally { busy = false; }
@@ -190,7 +201,14 @@ document.addEventListener("click", e => {
 addEventListener("popstate", () => { view.broker = null; render(); });
 $("btn").onclick = () => refresh(true);
 $("acc").onclick = switchAccount;
-document.addEventListener("visibilitychange", () => { if (!document.hidden) { render(); refresh(false); } });
+// accesso scaduto: lo rinnova il primo tocco sullo schermo (Google vuole un tocco per aprire la finestra).
+// Un solo tentativo per apertura, così se lo chiudi non si ripresenta a ogni tocco.
+let renewed = false;
+document.addEventListener("click", e => {
+  if (renewed || !store.get("ok") || validToken() || e.target.closest("#btn,#acc,.grip")) return;
+  renewed = true; refresh(true);
+});
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { renewed = false; render(); refresh(false); } });
 setInterval(() => { if (!document.hidden) { render(); refresh(false); } }, 60000);
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
 render(); if (store.get("ok")) refresh(false);
